@@ -48,6 +48,36 @@ pub type HMENU = *mut c_void;
 /// Monitor Handle type used by Win32 API
 pub type HMONITOR = *mut c_void;
 
+/// Configures how the Windows backend processes raw input.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum RawInputMode {
+    /// Dispatch every WM_INPUT separately.
+    #[default]
+    Immediate,
+
+    /// Read additional queued raw-input records in bounded batches after dispatching a
+    /// `WM_INPUT` normally. Each record still produces its individual device events; motion
+    /// is not coalesced and reads are not synchronized to frames.
+    ///
+    /// Each fetched batch is finished before ordinary messages are processed again or
+    /// fairness checks service pending timers and redraws. A batch may be delivered ahead of
+    /// interleaved `WM_INPUT_DEVICE_CHANGE` or other window messages.
+    ///
+    /// `GetRawInputBuffer` consumes `WM_INPUT` messages queued for *any* window on the calling
+    /// thread, not only winit's internal target window. Applications or embedded components that
+    /// register raw input to their own `HWND` on the same thread should stay on
+    /// [`Self::Immediate`].
+    ///
+    /// Falls back to [`Self::Immediate`] on 32-bit builds (including WOW64), when a message
+    /// hook is installed, or after a buffered-read/decoding error (including a record larger
+    /// than the internal buffer, such as a large HID report on the same thread). Hooks must be
+    /// able to observe every `WM_INPUT`, which is incompatible with consuming those messages in
+    /// bulk. Messages dispatched by nested Windows modal loops may also use the immediate path.
+    Buffered,
+}
+
 /// Describes a system-drawn backdrop material of a window.
 ///
 /// For a detailed explanation, see [`DWM_SYSTEMBACKDROP_TYPE docs`].
@@ -169,6 +199,11 @@ impl<W: CoreWindow> rwh_06::HasWindowHandle for AnyThread<W> {
 
 /// Additional methods on `EventLoop` that are specific to Windows.
 pub trait EventLoopBuilderExtWindows {
+    /// Configures how raw input is processed by the event loop.
+    ///
+    /// See [`RawInputMode::Buffered`] for batching semantics and fallback conditions.
+    fn with_raw_input_mode(&mut self, raw_input_mode: RawInputMode) -> &mut Self;
+
     /// Whether to allow the event loop to be created off of the main thread.
     ///
     /// By default, the window is only allowed to be created on the main
@@ -206,6 +241,9 @@ pub trait EventLoopBuilderExtWindows {
 
     /// A callback to be executed before dispatching a win32 message to the window procedure.
     /// Return true to disable winit's internal message dispatching.
+    ///
+    /// Installing a hook disables raw-input batching, even if [`RawInputMode::Buffered`] was
+    /// selected, so the hook can observe and intercept every retrieved `WM_INPUT` message.
     ///
     /// # Example
     ///
