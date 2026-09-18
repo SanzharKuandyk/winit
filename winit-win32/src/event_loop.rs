@@ -57,10 +57,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE,
     WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT,
-    WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_TOUCH, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::core::BOOL;
 use winit_core::application::ApplicationHandler;
@@ -73,7 +74,7 @@ use winit_core::error::{
     TransferError, UnknownTransfer,
 };
 use winit_core::event::{
-    DeviceEvent, DeviceId, EventTime, FingerId, Force, Ime, RawKeyEvent, ScrollSource,
+    EventTime, FingerId, Force, Ime, RawKeyEvent, ScrollSource,
     SurfaceSizeWriter, TabletToolButton, TabletToolData, TabletToolKind, TabletToolTilt,
     TouchPhase, WindowEvent,
 };
@@ -104,10 +105,11 @@ use crate::ime::ImeContext;
 use crate::keyboard::KeyEventBuilder;
 use crate::keyboard_layout::LAYOUT_CACHE;
 use crate::monitor::{self, MonitorHandle};
+use crate::raw_input::RawInputBuffer;
 use crate::util::{WIN10_BUILD_VERSION, wrap_device_id};
 use crate::window::{self, InitData, Window};
 use crate::window_state::{CursorFlags, ImeState, WindowFlags, WindowState};
-use crate::{raw_input, util};
+use crate::{RawInputMode, raw_input, util};
 
 // This is defined in `winuser.h` as a macro that expands to `UINT_MAX`
 const WHEEL_PAGESCROLL: u32 = u32::MAX;
@@ -115,6 +117,12 @@ const WHEEL_PAGESCROLL: u32 = u32::MAX;
 const DEFAULT_SCROLL_LINES_PER_WHEEL_DELTA: isize = 3;
 // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfoa#:~:text=SPI_GETWHEELSCROLLCHARS
 const DEFAULT_SCROLL_CHARACTERS_PER_WHEEL_DELTA: isize = 3;
+
+// In buffered mode, periodically service timers and paints between batches without breaking out
+// of the dispatch loop. Callback duration is outside the event loop's control, so the time
+// budget is not a hard deadline.
+const MAX_BUFFERED_DISPATCH_ITEMS: usize = 64;
+const BUFFERED_DISPATCH_BUDGET: Duration = Duration::from_millis(2);
 
 pub(crate) struct WindowData {
     pub window_state: Arc<Mutex<WindowState>>,
@@ -156,10 +164,6 @@ impl ThreadMsgTargetData {
     fn send_wakeup(&self) {
         self.event_loop_runner.send_event(Event::WakeUp);
     }
-
-    fn send_device_event(&self, device_id: DeviceId, event: DeviceEvent) {
-        self.event_loop_runner.send_event(Event::Device { device_id, event });
-    }
 }
 
 /// The result of a subclass procedure (the message handling callback)
@@ -171,6 +175,10 @@ pub(crate) enum ProcResult {
 
 pub struct EventLoop {
     runner: Rc<EventLoopRunner>,
+    raw_input_mode: RawInputMode,
+    // Keep fetched records until they have all been delivered (e.g. if interrupted by a redraw).
+    // Boxed so the default Immediate mode does not inflate EventLoop with the 4 KiB buffer.
+    raw_input_buffer: Option<Box<RawInputBuffer>>,
     msg_hook: Option<Box<dyn FnMut(*const c_void) -> bool + 'static>>,
     // It is a timer used on timed waits.
     // It is created lazily in case if we have `ControlFlow::WaitUntil`.
@@ -180,11 +188,14 @@ pub struct EventLoop {
 
 impl fmt::Debug for EventLoop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EventLoop").finish_non_exhaustive()
+        f.debug_struct("EventLoop")
+            .field("raw_input_mode", &self.raw_input_mode)
+            .finish_non_exhaustive()
     }
 }
 
 pub struct PlatformSpecificEventLoopAttributes {
+    pub raw_input_mode: RawInputMode,
     pub any_thread: bool,
     pub dpi_aware: bool,
     pub msg_hook: Option<Box<dyn FnMut(*const c_void) -> bool + 'static>>,
@@ -193,6 +204,7 @@ pub struct PlatformSpecificEventLoopAttributes {
 impl fmt::Debug for PlatformSpecificEventLoopAttributes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PlatformSpecificEventLoopAttributes")
+            .field("raw_input_mode", &self.raw_input_mode)
             .field("any_thread", &self.any_thread)
             .field("dpi_aware", &self.dpi_aware)
             .finish_non_exhaustive()
@@ -201,13 +213,19 @@ impl fmt::Debug for PlatformSpecificEventLoopAttributes {
 
 impl Default for PlatformSpecificEventLoopAttributes {
     fn default() -> Self {
-        Self { any_thread: false, dpi_aware: true, msg_hook: None }
+        Self {
+            raw_input_mode: RawInputMode::Immediate,
+            any_thread: false,
+            dpi_aware: true,
+            msg_hook: None,
+        }
     }
 }
 
 impl PartialEq for PlatformSpecificEventLoopAttributes {
     fn eq(&self, other: &Self) -> bool {
-        self.any_thread.eq(&other.any_thread)
+        self.raw_input_mode.eq(&other.raw_input_mode)
+            && self.any_thread.eq(&other.any_thread)
             && self.dpi_aware.eq(&other.dpi_aware)
             && match (&self.msg_hook, &other.msg_hook) {
                 (Some(this), Some(other)) => std::ptr::eq(&this, &other),
@@ -221,6 +239,7 @@ impl Eq for PlatformSpecificEventLoopAttributes {}
 
 impl std::hash::Hash for PlatformSpecificEventLoopAttributes {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.raw_input_mode.hash(state);
         self.any_thread.hash(state);
         self.dpi_aware.hash(state);
         std::ptr::hash(&self.msg_hook, state);
@@ -262,8 +281,20 @@ impl EventLoop {
             Default::default(),
         );
 
+        // A message hook must see every WM_INPUT. Unsupported architectures also use the
+        // ordinary message path, as RawInputBuffer::new returns None on those targets.
+        let raw_input_buffer = if attributes.raw_input_mode == RawInputMode::Buffered
+            && attributes.msg_hook.is_none()
+        {
+            RawInputBuffer::new().map(Box::new)
+        } else {
+            None
+        };
+
         Ok(EventLoop {
             runner: runner_shared,
+            raw_input_mode: attributes.raw_input_mode,
+            raw_input_buffer,
             msg_hook: attributes.msg_hook.take(),
             high_resolution_timer: None,
         })
@@ -288,7 +319,17 @@ impl EventLoop {
         // pending messages via `PeekMessage` until we come back to "wait" via
         // `MsgWaitForMultipleObjectsEx`.
         //
+        // In buffered mode, we also retain any unread raw-input records fetched via
+        // `GetRawInputBuffer` if dispatch is interrupted before the batch finishes.
+        //
         self.runner.prepare_wait();
+        // GetRawInputBuffer has already removed these records' WM_INPUT messages. Windows
+        // cannot wake us for them, so do not sleep while a partially delivered batch remains.
+        let timeout = if self.raw_input_buffer.as_ref().is_some_and(|buffer| !buffer.is_empty()) {
+            Some(Duration::ZERO)
+        } else {
+            timeout
+        };
         wait_for_messages_impl(
             &mut self.high_resolution_timer,
             self.runner.control_flow(),
@@ -298,7 +339,7 @@ impl EventLoop {
         self.runner.wakeup();
     }
 
-    /// Dispatch all queued messages via `PeekMessageW`
+    /// Dispatch all queued messages, batching raw input and servicing fairness in buffered mode.
     fn dispatch_peeked_messages(&mut self) {
         // We generally want to continue dispatching all pending messages
         // but we also allow dispatching to be interrupted as a means to
@@ -313,35 +354,151 @@ impl EventLoop {
         // API) and there's no API to construct or initialize a `MSG`. This
         // is the simplest way avoid uninitialized memory in Rust
         let mut msg: MSG = unsafe { mem::zeroed() };
+        let mut dispatch_started = self.raw_input_buffer.is_some().then(Instant::now);
+        let mut dispatched = 0;
 
         loop {
-            unsafe {
-                if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) == false.into() {
+            if self.should_interrupt_dispatch() {
+                break;
+            }
+
+            if self.raw_input_buffer.as_ref().is_some_and(|buffer| !buffer.is_empty()) {
+                if let Some(data) = self.next_buffered_raw_input() {
+                    unsafe { handle_raw_input(&self.runner, data) };
+                    // Match `thread_event_target_callback` so drags started from buffered device
+                    // events execute immediately rather than waiting for an unrelated message.
+                    self.runner.try_execute_drag_drop();
+                    if self.should_interrupt_dispatch() {
+                        break;
+                    }
+                }
+            } else {
+                // Keep normal Windows ordering between batches and allow WM_INPUT_DEVICE_CHANGE
+                // through between them. The WM_INPUT removed here must be read by the ordinary
+                // window procedure with GetRawInputData before we read additional records in bulk.
+                let message_available = unsafe {
+                    PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != false.into()
+                };
+                if !message_available {
+                    // PeekMessage can itself enter a window procedure for nonqueued messages.
+                    self.should_interrupt_dispatch();
                     break;
                 }
 
-                let handled = if let Some(callback) = self.msg_hook.as_deref_mut() {
-                    callback(&mut msg as *mut _ as *mut _)
-                } else {
-                    false
-                };
-                if !handled {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                let delivered = self.dispatch_message_with_hook(&mut msg);
+                if self.should_interrupt_dispatch() {
+                    break;
+                }
+
+                if delivered
+                    && msg.message == WM_INPUT
+                    && msg.hwnd == self.runner.thread_msg_target
+                    && self.raw_input_buffer.is_some()
+                {
+                    let budget_will_exhaust = dispatched + 1 >= MAX_BUFFERED_DISPATCH_ITEMS
+                        || dispatch_started
+                            .is_some_and(|start| start.elapsed() >= BUFFERED_DISPATCH_BUDGET);
+                    if !budget_will_exhaust
+                        && let Some(buffer) = self.raw_input_buffer.as_mut()
+                    {
+                        // Exactly one finite batch, not a drain-until-empty loop. Finish its
+                        // records before retrieving another WM_INPUT or running fairness.
+                        if let Err(error) = buffer.read() {
+                            tracing::warn!(
+                                "Disabling buffered raw input after read failure: {error}"
+                            );
+                            self.raw_input_buffer = None;
+                        }
+                    }
                 }
             }
 
-            if let Err(payload) = self.runner.take_panic_error() {
-                self.runner.reset_runner();
-                panic::resume_unwind(payload);
+            if self.raw_input_buffer.is_some() {
+                dispatched += 1;
+                let batch_pending =
+                    self.raw_input_buffer.as_ref().is_some_and(|buffer| !buffer.is_empty());
+                if !batch_pending {
+                    let budget_exhausted = dispatched >= MAX_BUFFERED_DISPATCH_ITEMS
+                        || dispatch_started
+                            .is_some_and(|start| start.elapsed() >= BUFFERED_DISPATCH_BUDGET);
+                    if budget_exhausted {
+                        self.dispatch_low_priority_messages();
+                        if self.should_interrupt_dispatch() {
+                            break;
+                        }
+                        // Reset the budget and keep draining instead of returning to wait_for_messages,
+                        // avoiding spurious AboutToWait/NewEvents cycles while messages remain queued.
+                        dispatched = 0;
+                        dispatch_started = Some(Instant::now());
+                    }
+                }
             }
+        }
+    }
 
-            if let Some(_code) = self.runner.exit_code() {
-                break;
-            }
+    fn dispatch_message_with_hook(&mut self, msg: &mut MSG) -> bool {
+        if let Some(callback) = self.msg_hook.as_deref_mut()
+            && callback(msg as *mut _ as *mut _)
+        {
+            return false;
+        }
+        unsafe {
+            TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
+        true
+    }
 
-            if self.runner.interrupt_msg_dispatch.get() {
-                break;
+    fn should_interrupt_dispatch(&mut self) -> bool {
+        if let Err(payload) = self.runner.take_panic_error() {
+            self.reset_runner();
+            panic::resume_unwind(payload);
+        }
+        self.runner.exit_code().is_some() || self.runner.interrupt_msg_dispatch.get()
+    }
+
+    fn reset_runner(&mut self) {
+        if let Some(buffer) = self.raw_input_buffer.as_mut() {
+            buffer.clear();
+        }
+        self.runner.reset_runner();
+    }
+
+    fn next_buffered_raw_input(&mut self) -> Option<RAWINPUT> {
+        match self.raw_input_buffer.as_mut()?.next_record() {
+            Ok(data) => data,
+            Err(error) => {
+                tracing::warn!("Disabling buffered raw input after invalid record: {error}");
+                self.raw_input_buffer = None;
+                None
+            },
+        }
+    }
+
+    fn dispatch_low_priority_messages(&mut self) {
+        // Input/posted messages normally precede timers and paint. Give low-priority work a
+        // bounded turn *after* ordinary processing, never ahead of it on every iteration.
+        // An internal-target paint may precede an application paint, so allow more than one;
+        // a delivered RedrawRequested still interrupts immediately via the runner.
+        for (message, limit) in [(WM_TIMER, 1), (WM_PAINT, 32)] {
+            for _ in 0..limit {
+                if self.should_interrupt_dispatch() {
+                    return;
+                }
+                let mut msg: MSG = unsafe { mem::zeroed() };
+                let available = unsafe {
+                    PeekMessageW(&mut msg, ptr::null_mut(), message, message, PM_REMOVE)
+                        != false.into()
+                };
+                if available {
+                    self.dispatch_message_with_hook(&mut msg);
+                }
+                if self.should_interrupt_dispatch() {
+                    return;
+                }
+                if !available {
+                    break;
+                }
             }
         }
     }
@@ -438,7 +595,7 @@ impl EventLoopExtPumpEvents for EventLoop {
 
             // Immediately reset the internal state for the loop to allow
             // the loop to be run more than once.
-            self.runner.reset_runner();
+            self.reset_runner();
             PumpStatus::Exit(code)
         } else {
             self.runner.prepare_wait();
@@ -475,7 +632,7 @@ impl EventLoopExtRunOnDemand for EventLoop {
         self.runner.loop_destroyed();
         self.runner.data_transfer().flush_clipboard_blocking();
 
-        self.runner.reset_runner();
+        self.reset_runner();
 
         if exit_code == 0 { Ok(()) } else { Err(EventLoopError::ExitFailure(exit_code)) }
     }
@@ -2739,7 +2896,7 @@ unsafe extern "system" fn thread_event_target_callback(
         },
         WM_INPUT => {
             if let Some(data) = raw_input::get_raw_input_data(lparam as _) {
-                unsafe { handle_raw_input(&userdata, data) };
+                unsafe { handle_raw_input(&userdata.event_loop_runner, data) };
             }
 
             unsafe { DefWindowProcW(window, msg, wparam, lparam) }
@@ -2775,12 +2932,13 @@ unsafe extern "system" fn thread_event_target_callback(
     result
 }
 
-unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
+unsafe fn handle_raw_input(runner: &Rc<EventLoopRunner>, data: RAWINPUT) {
     use winit_core::event::DeviceEvent::{Button, Key, MouseWheel, PointerMotion};
     use winit_core::event::ElementState::{Pressed, Released};
     use winit_core::event::MouseScrollDelta::LineDelta;
 
     let device_id = wrap_device_id(data.header.hDevice as _);
+    let send_device_event = |event| runner.send_event(Event::Device { device_id, event });
 
     if data.header.dwType == RIM_TYPEMOUSE {
         let mouse = unsafe { data.data.mouse };
@@ -2790,7 +2948,7 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
             let y = mouse.lLastY as f64;
 
             if x != 0.0 || y != 0.0 {
-                userdata.send_device_event(device_id, PointerMotion { delta: (x, y) });
+                send_device_event(PointerMotion { delta: (x, y) });
             }
         }
 
@@ -2798,18 +2956,18 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
         if util::has_flag(button_flags as u32, RI_MOUSE_WHEEL) {
             let button_data = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16;
             let delta = button_data as f32 / WHEEL_DELTA as f32;
-            userdata.send_device_event(device_id, MouseWheel { delta: LineDelta(0.0, delta) });
+            send_device_event(MouseWheel { delta: LineDelta(0.0, delta) });
         }
         if util::has_flag(button_flags as u32, RI_MOUSE_HWHEEL) {
             let button_data = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16;
             let delta = inverted_wheel_delta(button_data);
-            userdata.send_device_event(device_id, MouseWheel { delta: LineDelta(delta, 0.0) });
+            send_device_event(MouseWheel { delta: LineDelta(delta, 0.0) });
         }
 
         let button_state = raw_input::get_raw_mouse_button_state(button_flags as u32);
         for (button, state) in button_state.iter().enumerate() {
             if let Some(state) = *state {
-                userdata.send_device_event(device_id, Button { button: button as _, state });
+                send_device_event(Button { button: button as _, state });
             }
         }
     } else if data.header.dwType == RIM_TYPEKEYBOARD {
@@ -2825,7 +2983,7 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
         if let Some(physical_key) = raw_input::get_keyboard_physical_key(keyboard) {
             let state = if pressed { Pressed } else { Released };
 
-            userdata.send_device_event(device_id, Key(RawKeyEvent { physical_key, state }));
+            send_device_event(Key(RawKeyEvent { physical_key, state }));
         }
     }
 }
